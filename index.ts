@@ -25,28 +25,15 @@ const SAFETY = /content safety screening|safety (?:filter|screening|system)|mode
 // one model/CLI call. Recoverable by batching on the next attempt.
 const IMAGES_LIMIT = /at most \d+ image|limit-mm-per-prompt/i
 
-// Deterministic provider-side errors that a different provider route avoids:
-// NVIDIA "functions" that do not exist for the account, and gateway billing.
-// NOTE: NVIDIA "Function '<uuid>': Not found for account '<id>'" is
-// intentionally NOT classified as provider-switch (user decision): recover via
-// compaction / manual route change instead of automatic model switching.
-const PROVIDER_404 =
-  /Function id .* not found|Specified function in account .* is not found|functions? .* (?:not found|not available)/i
-const GATEWAY = /credit card|AI Gateway requires|billing|payment required|insufficient (?:quota|credits)/i
-// Provider quota exhausted for the day (Cloudflare free neurons, etc.): fixed
-// by moving to another route, retrying the same one never succeeds today.
-const QUOTA = /daily free allocation|free allocation of .*neuron|upgrade to .{0,30}paid plan|quota (?:exceeded|exhausted)/i
-// The selected model no longer exists for the provider (route dropped after a
-// catalog/restart change): deterministic, fixed by switching models.
-const NO_ROUTE = /model unavailable|no-route|model .* (?:not found|does not exist|unavailable)/i
-// The route's model was retired by the provider (the catalog may still list
-// it; the live API rejects it). Deterministic — switch routes.
-const EOL = /has reached its end of life|has been (?:deprecated|retired)|end of life|model .*(?:deprecated|retired)/i
-
 const IMAGES_HINT =
   "\n\n[автоподсказка] Внешний CLI принимает максимум 8 изображений в одном запросе — разбей на батчи по 8 и суммируй результаты. Ошибку 'At most 8 image(s)' не повторяй."
 
-type FailureKind = "network" | "safety" | "images" | "switch" | "unknown"
+// Deterministic provider-side failures (unknown/missing "functions", billing,
+// quota, dead or retired routes) are intentionally NOT switched automatically:
+// the user removed the route/model-switching feature (Nov 2026). Those errors
+// fall through to log-only plus bounded conservative re-prompts from the
+// watchdog; the route change is a manual decision.
+type FailureKind = "network" | "safety" | "images" | "unknown"
 
 function retryable(type?: string, message?: string): boolean {
   return NETWORK_MESSAGE.test(message ?? "") || NETWORK_TYPE.test(type ?? "")
@@ -56,7 +43,6 @@ function classify(type?: string, message?: string): FailureKind {
   const blob = `${type ?? ""}\n${message ?? ""}`
   if (SAFETY.test(blob)) return "safety"
   if (IMAGES_LIMIT.test(blob)) return "images"
-  if (PROVIDER_404.test(blob) || GATEWAY.test(blob) || QUOTA.test(blob) || NO_ROUTE.test(blob) || EOL.test(blob)) return "switch"
   if (retryable(type, message)) return "network"
   return "unknown"
 }
@@ -183,10 +169,6 @@ interface Ctx {
       model?: { providerID: string; id: string }
       delivery?: "queue" | "steer"
     }): Promise<unknown>
-    switchModel(input: {
-      sessionID: string
-      model: { providerID: string; id: string }
-    }): Promise<unknown>
     interrupt(input: { sessionID: string }): Promise<{ interrupted?: boolean }>
   }
   location?: { directory?: string }
@@ -239,12 +221,6 @@ export default Plugin.define({
     // While the transport keeps retrying, silence is not a hang.
     let lastProviderActivity = 0
     const RETRY_QUIET_MS = 5 * 60_000
-    // Provider to switch to when the current route fails deterministically
-    // (missing NVIDIA "functions", gateway without billing, ...).
-    const FALLBACK: Array<{ providerID: string; id: string }> =
-      options.fallback && options.fallback.length
-        ? options.fallback
-        : [{ providerID: "cloudflare-workers-ai", id: "@cf/zai-org/glm-4.7-flash" }]
     // Safety valves.
     const MAX_RECOVERIES = 3
     // Depth of automatic recovery chains (a recovery of a recovery of ...).
@@ -275,7 +251,6 @@ export default Plugin.define({
 
     const cycles = new Map<string, number>()
     const recoveries = new Map<string, number>()
-    const switches = new Map<string, number>()
     const failedAt = new Map<string, number>()
     const seenEvents = new Set<string>()
     // Known project directories, overridable via the `directories` option. The
@@ -357,49 +332,6 @@ export default Plugin.define({
       dbg(`${PLUGIN} safety recovery: ${sessionID} → ${newID} (dir=${dir}, depth=${chainDepth.get(newID)})`)
     }
 
-    /** Switch the session to a working provider route and re-prompt the last
-     *  user message — for deterministic provider errors (missing functions,
-     *  billing) where the current route will keep failing. */
-    async function switchAndRetry(sessionID: string, reason: string): Promise<void> {
-      const messages = await api.session!.context({ sessionID })
-      const target = findLastUser(messages)
-      if (!target) {
-        dbg(`${PLUGIN} switch recovery: no user message for ${sessionID}`)
-        return
-      }
-      let n = (switches.get(sessionID) ?? 0) + 1
-      if (n > FALLBACK.length) {
-        dbg(`${PLUGIN} switch recovery: exhausted ${FALLBACK.length} fallback routes for ${sessionID}`)
-        switches.delete(sessionID)
-        return
-      }
-      const model = FALLBACK[Math.min(n - 1, FALLBACK.length - 1)]
-      const info = await api.session!.get({ sessionID })
-      const current = info?.model ?? info?.info?.model
-      if (current?.providerID === model.providerID && current?.id === model.id && n < FALLBACK.length) n++
-      const route = FALLBACK[Math.min(n - 1, FALLBACK.length - 1)]
-      switches.set(sessionID, n)
-      try {
-        await api.session!.switchModel({ sessionID, model: route })
-      } catch {
-        dbg(`${PLUGIN} switch recovery: switchModel failed for ${sessionID}, retrying with prompt model`)
-      }
-      dbg(`${PLUGIN} deterministic provider failure (${truncate(reason, 80)}): switching ${sessionID} to ${route.providerID}/${route.id} and re-prompting`)
-      setTimeout(() => {
-        void api
-          .session!.prompt({
-            sessionID,
-            text: `${target.text}\n\n[автоподсказка] Предыдущая попытка упала на ошибке «${truncate(reason, 120)}» — продолжай задачу, обойдя проблему.`,
-            files: target.files,
-            delivery: "queue",
-          })
-          .catch((e: unknown) => {
-            switches.delete(sessionID)
-            dbg(`${PLUGIN} switch recovery failed: ${e instanceof Error ? e.message : String(e)}`)
-          })
-      }, DELAY)
-    }
-
     /** Shared recovery dispatch for both live events and the watchdog scan.
      *  The scan cannot classify (failed markers carry no error text), so it
      *  uses one conservative re-prompt per attempt, capped per session. */
@@ -475,10 +407,6 @@ export default Plugin.define({
               .prompt({ sessionID, text: target.text + IMAGES_HINT, files: target.files, delivery: "queue" })
               .catch((e: unknown) => dbg(`${PLUGIN} images re-prompt failed: ${e instanceof Error ? e.message : String(e)}`))
           }, DELAY)
-          return
-        }
-        case "switch": {
-          await switchAndRetry(sessionID, reason)
           return
         }
         case "network": {
