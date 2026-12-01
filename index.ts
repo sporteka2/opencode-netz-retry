@@ -145,8 +145,9 @@ interface ErrShape {
 
 interface SessionInfoLite {
   id?: string
-  info?: { id?: string; title?: string; time?: { updated?: number; created?: number } }
+  info?: { id?: string; title?: string; outcome?: string; time?: { updated?: number; created?: number } }
   title?: string
+  outcome?: string
   time?: { updated?: number; created?: number }
 }
 
@@ -376,18 +377,10 @@ export default Plugin.define({
       const reason = `${err.type ?? "?"}: ${truncate(err.message ?? "", 100)}`
       switch (kind) {
         case "safety": {
-          const origin = originOf(sessionID)
-          const n = (recoveries.get(origin) ?? 0) + 1
-          recoveries.set(origin, n)
-          cycles.delete(sessionID)
-          if ((chainDepth.get(sessionID) ?? 0) >= MAX_CHAIN || n > MAX_RECOVERIES) {
-            dbg(`${PLUGIN} giving up on ${sessionID} (chain depth ${chainDepth.get(sessionID) ?? 0}, recoveries ${n} of ${MAX_RECOVERIES} for origin ${origin})`)
-            return
-          }
-          dbg(`${PLUGIN} content-safety rejection for ${sessionID}; clean-session recovery #${n} (origin ${origin})`)
-          await recoverIntoCleanSession(sessionID, directory, reason, n).catch((e: unknown) =>
-            dbg(`${PLUGIN} safety recovery failed for ${sessionID}: ${e instanceof Error ? e.message : String(e)}`),
-          )
+          // Temporarily disabled (user decision, Nov 2026): safety failures are
+          // logged only — no clean-session recovery, no re-prompt. They used to
+          // spawn "auto-recovery from ..." chains that confused the user.
+          dbg(`${PLUGIN} content-safety rejection for ${sessionID}: ${reason} — recovery disabled, logging only`)
           return
         }
         case "images": {
@@ -533,6 +526,11 @@ export default Plugin.define({
         }
         const outcome = m.outcome ?? m.info?.outcome
         const t = m.time?.created ?? m.info?.time?.created
+        // Scanning backwards: the latest terminal marker wins. A "succeeded"
+        // marker closes the session — an older "failed" below it must not
+        // resurrect it. A manual "interrupted" is final for the same reason.
+        if (outcome === "succeeded") return undefined
+        if (outcome === "interrupted" && !selfInterrupted.has(sessionID)) return undefined
         // "failed" always; "interrupted" only when the plugin itself interrupted
         // the session (a manual Esc must stop the session for good).
         if (outcome === "failed" || (outcome === "interrupted" && selfInterrupted.has(sessionID))) return t ?? 0
@@ -590,7 +588,21 @@ export default Plugin.define({
             continue
           }
           checked++
-          const failedTime = findFailedIdle(messages, sessionID)
+          let failedTime = findFailedIdle(messages, sessionID)
+          // A terminal provider error (e.g. provider.invalid-output) can leave
+          // the session marked "failed" while the last context message is an
+          // assistant step without an outcome marker; findFailedIdle() stops
+          // there. The session-level outcome is authoritative in that case.
+          // Manual "interrupted" is never handled here — it stays final.
+          const sessionOutcome = s.outcome ?? s.info?.outcome
+          if (
+            !failedTime &&
+            sessionOutcome === "failed" &&
+            updated &&
+            updated > (failedAt.get(sessionID) ?? 0)
+          ) {
+            failedTime = updated
+          }
           if (!failedTime || failedTime <= (failedAt.get(sessionID) ?? 0)) {
             // Hung step (no failure event, no new messages for STUCK_MS):
             // with headerTimeout:false a dead socket waits forever.
