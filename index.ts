@@ -170,6 +170,7 @@ interface Ctx {
       model?: { providerID: string; id: string }
       delivery?: "queue" | "steer"
     }): Promise<unknown>
+    inbox?(input: { sessionID: string }): Promise<{ data?: Array<{ id?: string; payload?: { text?: string }; text?: string }> }>
     interrupt(input: { sessionID: string }): Promise<{ interrupted?: boolean }>
   }
   location?: { directory?: string }
@@ -339,6 +340,23 @@ export default Plugin.define({
     const scanAttempts = new Map<string, number>()
     for (const [k, v] of Object.entries(loadChain().scan)) scanAttempts.set(k, v)
     const stuckAttempts = new Map<string, number>()
+
+    const normalizePrompt = (text: string): string => text.replace(/\s+/g, " ").trim()
+
+    async function alreadyQueued(sessionID: string, text: string): Promise<boolean> {
+      if (!api.session?.inbox) return false
+      try {
+        const res = await api.session.inbox({ sessionID })
+        const items = res?.data ?? []
+        const target = normalizePrompt(text)
+        return items.some((it) => {
+          const cur = normalizePrompt(String(it?.payload?.text ?? it?.text ?? ""))
+          return cur === target
+        })
+      } catch {
+        return false
+      }
+    }
     async function handleFailureLocked(
       sessionID: string,
       err: ErrShape,
@@ -362,11 +380,16 @@ export default Plugin.define({
         const messages = await api.session!.context({ sessionID })
         const target = findLastUser(messages)
         if (!target) return
+        const text = `${target.text}\n\n[автоподсказка] Предыдущая попытка не завершилась. Продолжи задачу.`
+        if (await alreadyQueued(sessionID, text)) {
+          dbg(`${PLUGIN} scan: ${sessionID} already has identical queued prompt, skipping re-prompt #${n}`)
+          return
+        }
         setTimeout(() => {
           void api.session!
             .prompt({
               sessionID,
-              text: `${target.text}\n\n[автоподсказка] Предыдущая попытка не завершилась. Продолжи задачу.`,
+              text,
               files: target.files,
               delivery: "queue",
             })
@@ -395,9 +418,14 @@ export default Plugin.define({
           const target = findLastUser(messages)
           if (!target) return
           dbg(`${PLUGIN} images-limit failure for ${sessionID}; re-prompting with batching hint #${n}`)
+          const text = target.text + IMAGES_HINT
+          if (await alreadyQueued(sessionID, text)) {
+            dbg(`${PLUGIN} images-limit: ${sessionID} already has identical queued prompt, skipping re-prompt #${n}`)
+            return
+          }
           setTimeout(() => {
             void api.session!
-              .prompt({ sessionID, text: target.text + IMAGES_HINT, files: target.files, delivery: "queue" })
+              .prompt({ sessionID, text, files: target.files, delivery: "queue" })
               .catch((e: unknown) => dbg(`${PLUGIN} images re-prompt failed: ${e instanceof Error ? e.message : String(e)}`))
           }, DELAY)
           return
@@ -413,6 +441,10 @@ export default Plugin.define({
           const target = findLastUser(messages)
           if (!target) return
           dbg(`${PLUGIN} network failure for ${sessionID} (${reason}); re-prompt scheduled in ${backoff}ms (auto retry #${n}, files=${target.files?.length ?? 0})`)
+          if (await alreadyQueued(sessionID, target.text)) {
+            dbg(`${PLUGIN} network: ${sessionID} already has identical queued prompt, skipping re-prompt #${n}`)
+            return
+          }
           setTimeout(() => {
             void api.session!
               .prompt({ sessionID, text: target.text, files: target.files, delivery: "queue" })
