@@ -170,7 +170,7 @@ interface Ctx {
       model?: { providerID: string; id: string }
       delivery?: "queue" | "steer"
     }): Promise<unknown>
-    inbox?(input: { sessionID: string }): Promise<{ data?: Array<{ id?: string; payload?: { text?: string }; text?: string }> }>
+
     interrupt(input: { sessionID: string }): Promise<{ interrupted?: boolean }>
   }
   location?: { directory?: string }
@@ -343,19 +343,53 @@ export default Plugin.define({
 
     const normalizePrompt = (text: string): string => text.replace(/\s+/g, " ").trim()
 
-    async function alreadyQueued(sessionID: string, text: string): Promise<boolean> {
-      if (!api.session?.inbox) return false
-      try {
-        const res = await api.session.inbox({ sessionID })
-        const items = res?.data ?? []
-        const target = normalizePrompt(text)
-        return items.some((it) => {
-          const cur = normalizePrompt(String(it?.payload?.text ?? it?.text ?? ""))
-          return cur === target
-        })
-      } catch {
-        return false
+    /** A queued prompt lives in the session inbox until the session consumes it.
+     *  The plugin API has no inbox method, so track pending prompts on disk:
+     *  every plugin instance shares the same lock dir. A prompt is considered
+     *  still pending when the same normalized text was scheduled recently and
+     *  no newer user message has appeared in the session context. */
+    const PROMPT_LOCK_MS = 30 * 60_000
+    function promptLockPath(sessionID: string): string {
+      return `${LOCK_DIR}/prompt-${sessionID.replace(/[^a-zA-Z0-9_-]/g, "")}`
+    }
+    function lastUserCreated(messages: readonly unknown[]): number {
+      let at = 0
+      for (const m of messages) {
+        const u = m as { type?: string; info?: { type?: string; time?: { created?: number } }; time?: { created?: number } }
+        const kind = u.info?.type ?? u.type
+        if (kind !== "user") continue
+        const t = u.time?.created ?? u.info?.time?.created ?? 0
+        if (t > at) at = t
       }
+      return at
+    }
+    async function alreadyQueued(
+      sessionID: string,
+      text: string,
+      messages: readonly unknown[],
+    ): Promise<boolean> {
+      try {
+        const raw = readFileSync(promptLockPath(sessionID), "utf8")
+        const [savedText, savedAt] = raw.split("\t")
+        const at = Number(savedAt)
+        if (
+          normalizePrompt(savedText ?? "") === normalizePrompt(text) &&
+          Number.isFinite(at) &&
+          Date.now() - at < PROMPT_LOCK_MS &&
+          at >= lastUserCreated(messages)
+        ) {
+          dbg(`${PLUGIN} ${sessionID}: identical prompt already queued, skipping duplicate`)
+          return true
+        }
+      } catch {
+        /* no lock yet */
+      }
+      return false
+    }
+    function markQueued(sessionID: string, text: string): void {
+      try {
+        writeFileSync(promptLockPath(sessionID), `${normalizePrompt(text)}\t${Date.now()}`)
+      } catch { /* best-effort */ }
     }
     async function handleFailureLocked(
       sessionID: string,
@@ -381,10 +415,8 @@ export default Plugin.define({
         const target = findLastUser(messages)
         if (!target) return
         const text = `${target.text}\n\n[автоподсказка] Предыдущая попытка не завершилась. Продолжи задачу.`
-        if (await alreadyQueued(sessionID, text)) {
-          dbg(`${PLUGIN} scan: ${sessionID} already has identical queued prompt, skipping re-prompt #${n}`)
-          return
-        }
+        if (await alreadyQueued(sessionID, text, messages)) return
+        markQueued(sessionID, text)
         setTimeout(() => {
           void api.session!
             .prompt({
@@ -419,10 +451,8 @@ export default Plugin.define({
           if (!target) return
           dbg(`${PLUGIN} images-limit failure for ${sessionID}; re-prompting with batching hint #${n}`)
           const text = target.text + IMAGES_HINT
-          if (await alreadyQueued(sessionID, text)) {
-            dbg(`${PLUGIN} images-limit: ${sessionID} already has identical queued prompt, skipping re-prompt #${n}`)
-            return
-          }
+          if (await alreadyQueued(sessionID, text, messages)) return
+          markQueued(sessionID, text)
           setTimeout(() => {
             void api.session!
               .prompt({ sessionID, text, files: target.files, delivery: "queue" })
@@ -441,10 +471,8 @@ export default Plugin.define({
           const target = findLastUser(messages)
           if (!target) return
           dbg(`${PLUGIN} network failure for ${sessionID} (${reason}); re-prompt scheduled in ${backoff}ms (auto retry #${n}, files=${target.files?.length ?? 0})`)
-          if (await alreadyQueued(sessionID, target.text)) {
-            dbg(`${PLUGIN} network: ${sessionID} already has identical queued prompt, skipping re-prompt #${n}`)
-            return
-          }
+          if (await alreadyQueued(sessionID, target.text, messages)) return
+          markQueued(sessionID, target.text)
           setTimeout(() => {
             void api.session!
               .prompt({ sessionID, text: target.text, files: target.files, delivery: "queue" })
